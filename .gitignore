@@ -56,3 +56,4 @@ android_app/build/
 # Local credentials (never commit)
 *.local.txt
 
+*-log.*txt

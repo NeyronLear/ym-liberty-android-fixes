@@ -260,9 +260,22 @@ function vibeSeeds() {
 function pushVibeSeedsToClient() {
   if (typeof YandexClient === 'undefined' || !YandexClient) return;
   YandexClient.waveSeeds = vibeSeeds();
+  // Rotor's session `queue` is the list of tracks it must not offer again.
+  // The upcoming queue alone is not enough: after a restart it holds only a
+  // few dozen ids, while the persisted history knows everything already
+  // played. Feed both, oldest first, and let the client cap the payload.
   YandexClient.waveQueueProvider = () => {
-    if (state.queueMode !== 'vibe') return [];
-    return state.queue.slice(-50).map(t => t && t.id).filter(Boolean);
+    const ids = [];
+    const seen = new Set();
+    const add = value => {
+      const id = String(value == null ? '' : value);
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      ids.push(id);
+    };
+    Array.from(state.vibeHistory || []).slice(-80).forEach(add);
+    (state.queue || []).slice(-20).forEach(t => t && add(t.id));
+    return ids.slice(-100);
   };
 }
 
@@ -370,7 +383,7 @@ async function applyVibeSettings() {
   state.vibeBatchByTrack = {};
   setVibeCursor('user:onyourwave', null);
   try {
-    const loaded = await loadVibeTracksFromRotor({
+    const loaded = await loadVibeTracksWithReset({
       station: 'user:onyourwave',
       anchor: null,
       minFresh: 8,
@@ -1209,6 +1222,15 @@ let pendingLoad = null;
 let pendingResumePosition = 0;
 let vibeContinueRetries = 0;
 
+// Guards against starting the same track twice when a manual skip and a
+// crossfade auto-advance collide on the same queue entry.
+let lastTrackStart = { id: '', at: 0 };
+const TRACK_START_DEDUP_MS = 1500;
+
+function noteTrackStart(trackId) {
+  lastTrackStart = { id: String(trackId || ''), at: Date.now() };
+}
+
 function isNetworkError(e) {
   if (!e) return false;
   if (e.name === 'TypeError') return true;
@@ -1458,6 +1480,7 @@ let crossfadeInterval = null;
 let crossfadeTimer = null;
 
 function resetCrossfadeState() {
+  const wasCrossfading = isCrossfading;
   if (crossfadeInterval) {
     clearInterval(crossfadeInterval);
     crossfadeInterval = null;
@@ -1467,6 +1490,11 @@ function resetCrossfadeState() {
     crossfadeTimer = null;
   }
   isCrossfading = false;
+  if (wasCrossfading) {
+    // The incoming player of a cancelled transition must not keep playing
+    // under the track the user just selected.
+    try { preloadPlayer.pause(); } catch (e) {}
+  }
   try {
     playerA.volume = 1;
     playerB.volume = 1;
@@ -1489,6 +1517,10 @@ function checkAndTriggerCrossfade() {
 async function startCrossfade(durationSec) {
   if (isCrossfading) return;
   isCrossfading = true;
+  // A skip/pause cancels the transition by bumping the generation (or by
+  // calling resetCrossfadeState). Remember which transition this is so the
+  // slow play() promise and the timers below cannot revive it afterwards.
+  const transitionGen = playGeneration;
 
   const outgoingPlayer = activePlayer;
   const incomingPlayer = preloadPlayer;
@@ -1503,11 +1535,21 @@ async function startCrossfade(durationSec) {
     return;
   }
 
+  // The user skipped while the incoming player was starting. Stop it, unless
+  // playTrack() has already promoted it to the active player for the selected
+  // track — pausing it then would silently kill the new playback.
+  if (!isCrossfading || transitionGen !== playGeneration || outgoingPlayer !== activePlayer) {
+    if (incomingPlayer !== activePlayer) {
+      try { incomingPlayer.pause(); } catch (e) {}
+    }
+    return;
+  }
+
   const startTime = Date.now();
   const totalMs = Math.max(durationSec * 1000, 800);
 
   crossfadeInterval = setInterval(() => {
-    if (!isCrossfading || outgoingPlayer !== activePlayer) {
+    if (!isCrossfading || outgoingPlayer !== activePlayer || transitionGen !== playGeneration) {
       clearInterval(crossfadeInterval);
       return;
     }
@@ -1518,24 +1560,32 @@ async function startCrossfade(durationSec) {
     incomingPlayer.volume = Math.min(progress, 1);
 
     if (progress >= 1) {
-      finishCrossfade(outgoingPlayer, incomingPlayer, nextTrackInfo);
+      finishCrossfade(outgoingPlayer, incomingPlayer, nextTrackInfo, transitionGen);
     }
   }, 50);
 
   crossfadeTimer = setTimeout(() => {
-    if (isCrossfading && outgoingPlayer === activePlayer) {
-      finishCrossfade(outgoingPlayer, incomingPlayer, nextTrackInfo);
+    if (isCrossfading && outgoingPlayer === activePlayer && transitionGen === playGeneration) {
+      finishCrossfade(outgoingPlayer, incomingPlayer, nextTrackInfo, transitionGen);
     }
   }, totalMs + 200);
 }
 
-function finishCrossfade(outgoingPlayer, incomingPlayer, nextTrackInfo) {
+function finishCrossfade(outgoingPlayer, incomingPlayer, nextTrackInfo, transitionGen) {
   if (crossfadeInterval) clearInterval(crossfadeInterval);
   if (crossfadeTimer) clearTimeout(crossfadeTimer);
   crossfadeInterval = null;
   crossfadeTimer = null;
 
   if (!isCrossfading) return;
+  if (transitionGen !== undefined && transitionGen !== playGeneration) {
+    // Superseded between the last interval tick and this call. Never pause the
+    // player that a newer playTrack() call has already made active.
+    if (incomingPlayer !== activePlayer) {
+      try { incomingPlayer.pause(); } catch (e) {}
+    }
+    return;
+  }
 
   // The outgoing player is silenced before its own 'ended' event can fire, so the
   // completion must be reported here. Without this, every crossfaded track looked
@@ -1596,11 +1646,7 @@ function finishCrossfade(outgoingPlayer, incomingPlayer, nextTrackInfo) {
     }
     const queuedByHand = state.queue[state.queueIndex]?._fromUser;
     if (nextTrackInfo && !queuedByHand) {
-      vibeHistoryAdd(nextTrackInfo.id);
-      sendFeedback('trackStarted', nextTrackInfo.id, 0);
-      if (typeof addTrackToCloudSync === 'function') {
-        addTrackToCloudSync(nextTrackInfo.id, nextTrackInfo.track?.albums?.[0]?.id || 0);
-      }
+      markVibeTrackStarted(nextTrackInfo);
     }
   } else if (!repeatOne) {
     if (state.isShuffle && state.queue[state.queueIndex + 1]?._userQueued) {
@@ -1620,6 +1666,7 @@ function finishCrossfade(outgoingPlayer, incomingPlayer, nextTrackInfo) {
   const targetTrack = nextTrackInfo || state.queue[state.queueIndex];
   if (targetTrack) {
     updateTrackUI(targetTrack);
+    noteTrackStart(targetTrack.id);
   }
 
   state.isPlaying = true;
@@ -1666,34 +1713,12 @@ async function playNext(isUserSkip = true) {
     if (state.queueIndex >= state.queue.length) {
       await fetchMoreVibeTracks();
       if (state.queueIndex >= state.queue.length) {
-        // Fallback: fetch a fresh batch directly so continuous playback never
-        // falls back to track 0. Must be deduped too — this is exactly the
-        // moment a naive concat() would loop the queue. The cursor is already
-        // at the end of the previous batch, so this asks Rotor for what comes
-        // after it (and keeps advancing if several batches are known).
-        try {
-          const station = state.currentStation || 'user:onyourwave';
-          const existingIds = new Set(state.queue.map(t => String(t.id)));
-          const currentTr = state.currentTrack || state.queue[state.queueIndex];
-          const loaded = await loadVibeTracksFromRotor({
-            station,
-            anchor: currentTr ? currentTr.id : getVibeCursor(station),
-            excludeIds: existingIds,
-            minFresh: 5,
-            maxRequests: 3
-          });
-          applyVibeLoad(loaded, station);
-          let extra = loaded.tracks;
-          if (extra.length === 0 && loaded.pool.length > 0) {
-            extra = leastRecentlyPlayedVibeTracks(loaded.pool, existingIds, 10);
-          }
-          // A background refill may have appended the same tracks while this
-          // fallback was in flight; only add what the live queue lacks.
-          const added = appendFreshVibeTracks(extra);
-          if (added.length > 0) {
-            ensureVibeBatch(added, loaded.data && loaded.data.batchId);
-          }
-        } catch(e) {}
+        // The shared refill returned nothing new. Ask once more through the
+        // same single-flight helper: the previous request has released its
+        // slot, so this is a real retry (with the Rotor-session reset and the
+        // fallback dedup built in), while a parallel refill would join the
+        // in-flight promise instead of duplicating the request.
+        await fetchMoreVibeTracks();
       }
     }
     if (state.queueIndex < state.queue.length) {
@@ -1799,7 +1824,17 @@ async function playPrev() {
 
 function playQueueTrack(track) {
   if (!track) return;
-  
+
+  // A manual skip can land on the track the crossfade has just swapped in.
+  // Restarting it would fetch the stream again, emit a second trackStarted and
+  // can briefly play the outgoing buffer. Treat the request as already handled.
+  if (state.queueMode === 'vibe'
+      && lastTrackStart.id === String(track.id) && Date.now() - lastTrackStart.at < TRACK_START_DEDUP_MS
+      && state.isPlaying && activePlayer && !activePlayer.paused) {
+    ylog('WAVE', `duplicate play ignored id=${track.id}`);
+    return;
+  }
+
   let artist = 'Unknown';
   if (typeof track.artists === 'string') {
     artist = track.artists;
@@ -1823,11 +1858,7 @@ function playQueueTrack(track) {
   // Tracks the user slipped into the Wave by hand were not recommended by
   // the station, so they must not feed its trackStarted/skip feedback.
   if (state.queueMode === 'vibe' && !track._fromUser) {
-    vibeHistoryAdd(track.id);
-    sendFeedback('trackStarted', track.id, 0);
-    if (typeof addTrackToCloudSync === 'function') {
-      addTrackToCloudSync(track.id, track.albums?.[0]?.id || track.albumId || track.track?.albums?.[0]?.id || 0);
-    }
+    markVibeTrackStarted(track);
   }
   
   const artistId = track.artistId ||
@@ -1844,6 +1875,7 @@ async function playTrack(id, title, artist, cover, explicit, isLiberty, artistId
   const idStr = String(id);
   const trackInfo = { id: idStr, title, artist, cover, explicit, isLiberty, artistId, track: rawTrack };
   updateTrackUI(trackInfo);
+  noteTrackStart(idStr);
   const generation = ++playGeneration;
   pendingResumePosition = 0;
   pendingLoad = { generation, since: Date.now() };
@@ -3064,6 +3096,47 @@ state.vibeHistory = loadVibeHistory();
 // no more music.
 const VIBE_DEDUP_LIMIT = 1000; // how many history ids we consider "recent enough" to avoid
 
+// How long a fallback track must have been off the air before it may be
+// replayed. Rotor can answer a refill with nothing but known tracks; the old
+// behaviour then re-queued the "least recently played" pool, which after a
+// burst of skips could be the track that stopped seconds ago. A stale Rotor
+// session is retried first (loadVibeTracksWithReset); this guard only removes
+// the literal echoes that remain.
+const VIBE_FALLBACK_MIN_AGE_MS = 30 * 60 * 1000;
+
+// Wall-clock of the last play per id. The history only stores order, but the
+// fallback needs to tell "listened five minutes ago" from "listened last
+// night". Stored as [id, timestamp] pairs so the order survives JSON.
+const VIBE_LAST_PLAYED_KEY = 'ym_vibe_last_played';
+function loadVibeLastPlayed() {
+  try {
+    const raw = localStorage.getItem(VIBE_LAST_PLAYED_KEY);
+    if (!raw) return new Map();
+    const arr = JSON.parse(raw);
+    const map = new Map();
+    if (Array.isArray(arr)) {
+      arr.forEach(entry => {
+        if (!Array.isArray(entry) || entry.length < 2) return;
+        const id = String(entry[0]);
+        const at = Number(entry[1]);
+        if (id && Number.isFinite(at) && at > 0) map.set(id, at);
+      });
+    }
+    return map;
+  } catch (e) {
+    return new Map();
+  }
+}
+
+function saveVibeLastPlayed() {
+  try {
+    const pairs = Array.from(state.vibeLastPlayed || []).slice(-VIBE_DEDUP_LIMIT);
+    localStorage.setItem(VIBE_LAST_PLAYED_KEY, JSON.stringify(pairs));
+  } catch (e) {}
+}
+
+state.vibeLastPlayed = loadVibeLastPlayed();
+
 function vibeHistoryAdd(trackId) {
   if (!trackId) return;
   state.vibeHistory = state.vibeHistory || new Set();
@@ -3076,6 +3149,43 @@ function vibeHistoryAdd(trackId) {
     state.vibeHistory.delete(iter.next().value);
   }
   if (typeof saveVibeHistory === 'function') saveVibeHistory();
+
+  state.vibeLastPlayed = state.vibeLastPlayed || new Map();
+  state.vibeLastPlayed.delete(id);
+  state.vibeLastPlayed.set(id, Date.now());
+  while (state.vibeLastPlayed.size > VIBE_DEDUP_LIMIT) {
+    const iter = state.vibeLastPlayed.keys();
+    state.vibeLastPlayed.delete(iter.next().value);
+  }
+  if (typeof saveVibeLastPlayed === 'function') saveVibeLastPlayed();
+}
+
+// A skip that lands exactly on a crossfade boundary makes both
+// finishCrossfade() and playQueueTrack() announce the same track. The station
+// must see one trackStarted per play, and history/cloud sync must not run
+// twice. The window is short on purpose: a genuine replay after a longer pause
+// is still reported.
+let lastVibeStart = { id: '', at: 0 };
+const VIBE_START_DEDUP_MS = 2000;
+
+function markVibeTrackStarted(track) {
+  if (!track) return false;
+  const id = String(track.id || (track.track && track.track.id) || '');
+  if (!id) return false;
+  const now = Date.now();
+  if (lastVibeStart.id === id && now - lastVibeStart.at < VIBE_START_DEDUP_MS) {
+    ylog('WAVE', `duplicate start ignored id=${id}`);
+    return false;
+  }
+  lastVibeStart = { id, at: now };
+  vibeHistoryAdd(id);
+  sendFeedback('trackStarted', id, 0);
+  const albumId = (track.albums && track.albums[0] && track.albums[0].id)
+    || track.albumId
+    || (track.track && track.track.albums && track.track.albums[0] && track.track.albums[0].id)
+    || 0;
+  if (typeof addTrackToCloudSync === 'function') addTrackToCloudSync(id, albumId);
+  return true;
 }
 
 function vibeIsKnown(trackId) {
@@ -3113,9 +3223,11 @@ function dedupeVibeBatch(candidates, extraIds, lookback = VIBE_DEDUP_LIMIT) {
 /**
  * Last-resort ordering used only when Rotor itself keeps returning known tracks:
  * tracks heard longest ago (or never heard) go first, so a forced replay never
- * replays the current queue or the immediately previous tracks.
+ * replays the current queue or the immediately previous tracks. Tracks played
+ * within `minAgeMs` are skipped outright; ids without a recorded timestamp
+ * (history restored from the account playlist) are treated as old enough.
  */
-function leastRecentlyPlayedVibeTracks(candidates, extraIds, limit = 20) {
+function leastRecentlyPlayedVibeTracks(candidates, extraIds, limit = 20, minAgeMs = VIBE_FALLBACK_MIN_AGE_MS) {
   const list = Array.isArray(candidates) ? candidates.filter(t => t && t.id) : [];
   if (list.length === 0) return [];
 
@@ -3123,12 +3235,18 @@ function leastRecentlyPlayedVibeTracks(candidates, extraIds, limit = 20) {
   if (extraIds) extraIds.forEach(id => blocked.add(String(id)));
   const historyPos = new Map();
   Array.from(state.vibeHistory || []).forEach((id, idx) => historyPos.set(String(id), idx));
+  const lastPlayed = state.vibeLastPlayed || new Map();
+  const now = Date.now();
 
   const seen = new Set();
   return list
     .filter(t => {
       const id = String(t.id);
       if (blocked.has(id) || seen.has(id)) return false;
+      if (minAgeMs > 0) {
+        const at = lastPlayed.get(id);
+        if (at && now - at < minAgeMs) return false;
+      }
       seen.add(id);
       return true;
     })
@@ -3268,6 +3386,7 @@ async function loadVibeTracksFromRotor(options = {}) {
   const poolIds = new Set();
   const visitedCursors = new Set();
   let lastData = null;
+  let requestCount = 0;
 
   for (let attempt = 0; attempt < maxRequests; attempt++) {
     if (cursor && visitedCursors.has(cursor)) break;
@@ -3275,6 +3394,7 @@ async function loadVibeTracksFromRotor(options = {}) {
 
     let data;
     try {
+      requestCount++;
       data = await YandexClient.getVibe(state.token, cursor, station);
     } catch (e) {
       // The first request must surface the error (startVibe shows a toast);
@@ -3316,7 +3436,38 @@ async function loadVibeTracksFromRotor(options = {}) {
     if (fresh.length >= minFresh) break;
   }
 
-  return { tracks: fresh, pool, data: lastData, cursor, batches };
+  return { tracks: fresh, pool, data: lastData, cursor, batches, requests: requestCount };
+}
+
+/**
+ * loadVibeTracksFromRotor() plus one retry on a fresh Rotor session.
+ *
+ * When every candidate is a track we already played, the current session has
+ * learned a pool that is too narrow (or it is stale after a restart). Starting
+ * a new session does not lose the local history — it is passed as the session
+ * queue on the next request — but it drops the in-session state that made the
+ * station repeat itself. The retry only happens when the first attempt
+ * actually returned known tracks; an empty or failed response is not retried.
+ */
+async function loadVibeTracksWithReset(options = {}) {
+  let loaded = await loadVibeTracksFromRotor(options);
+  if (loaded.tracks.length > 0 || loaded.pool.length === 0) return loaded;
+
+  // Only the main Wave uses a Rotor session; a track station is served by the
+  // station endpoint and must not discard the My Wave session on a retry.
+  if (options.station && options.station !== 'user:onyourwave') return loaded;
+
+  if (typeof YandexClient.resetWaveSession === 'function') YandexClient.resetWaveSession();
+  try {
+    const retried = await loadVibeTracksFromRotor(options);
+    if (retried.tracks.length > 0 || retried.pool.length > 0) return retried;
+  } catch (e) {
+    // The first request succeeded with a usable pool; only the retry failed.
+    // Keep that pool for the caller's fallback instead of turning the whole
+    // refill into an error.
+    console.warn('Vibe retry on a fresh Rotor session failed:', e);
+  }
+  return loaded;
 }
 
 // Commit a completed Rotor load to the live session state. Callers must only do
@@ -3360,7 +3511,7 @@ async function startVibe() {
   
   try {
     // Ask for several consecutive batches if the first ones are already known.
-    const loaded = await loadVibeTracksFromRotor({
+    const loaded = await loadVibeTracksWithReset({
       station: 'user:onyourwave',
       anchor: null,
       minFresh: 8,
@@ -3383,11 +3534,17 @@ async function startVibe() {
     // Last resort: every batch Rotor sent is already in the history. Play the
     // tracks we heard longest ago instead of the same recent ones again.
     let freshTracks = loaded.tracks;
+    let usedFallback = false;
     if (freshTracks.length === 0 && loaded.pool.length > 0) {
       freshTracks = leastRecentlyPlayedVibeTracks(loaded.pool, null, 10);
+      usedFallback = true;
       ensureVibeBatch(freshTracks, data && data.batchId);
     }
-    
+
+    ylog('WAVE', `start session=${YandexClient._waveSession ? YandexClient._waveSession.id : 'none'}`
+      + ` requests=${loaded.requests || 0} fresh=${loaded.tracks.length} pool=${loaded.pool.length}`
+      + ` fallback=${usedFallback ? freshTracks.length : 0}`);
+
     if (freshTracks.length > 0) {
       state.queueMode = 'vibe';
       state.queue = freshTracks;
@@ -3452,7 +3609,7 @@ async function fetchMoreVibeTracksOnce(requestSeq) {
     const currentTr = state.currentTrack || state.queue[state.queueIndex];
     const anchor = currentTr ? currentTr.id : getVibeCursor(station);
 
-    const loaded = await loadVibeTracksFromRotor({
+    const loaded = await loadVibeTracksWithReset({
       station,
       anchor,
       excludeIds: existingIds,
@@ -3477,6 +3634,10 @@ async function fetchMoreVibeTracksOnce(requestSeq) {
     if (usedFallback && added.length > 0) {
       ensureVibeBatch(added, loaded.data && loaded.data.batchId);
     }
+
+    ylog('WAVE', `refill session=${YandexClient._waveSession ? YandexClient._waveSession.id : 'none'}`
+      + ` anchor=${anchor || '-'} requests=${loaded.requests || 0} fresh=${loaded.tracks.length}`
+      + ` pool=${loaded.pool.length} fallback=${usedFallback ? freshTracks.length : 0} added=${added.length}`);
 
     if (added.length > 0) {
       // Prune played tracks far in the past to avoid unbounded queue growth.
@@ -3534,7 +3695,7 @@ async function startTrackVibe(seedTrack) {
   try {
     // A track station is independent of "Моя Волна": give it its own cursor
     // (set above) and advance through known batches like the main wave.
-    const loaded = await loadVibeTracksFromRotor({
+    const loaded = await loadVibeTracksWithReset({
       station: state.currentStation,
       anchor: null,
       excludeIds: [String(trackId)],
@@ -6532,7 +6693,9 @@ function getAppVersionInfo() {
 
 // Updates come from this fork's GitHub releases. The tag is "v<versionName>",
 // the APK is a release asset, and the release body is the changelog.
-const UPDATE_REPO = 'DverkaSK/ym-liberty-android';
+
+// Changed repo's URL for convenience
+const UPDATE_REPO = 'NeyronLear/ym-liberty-android-fixes';
 const UPDATE_ASSET_PREFIX = `https://github.com/${UPDATE_REPO}/releases/download/`;
 
 function compareVersionNames(a, b) {

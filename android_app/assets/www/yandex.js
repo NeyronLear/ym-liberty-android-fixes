@@ -479,10 +479,45 @@ const YandexClient = {
   // Optional () => [trackIds] of tracks the app already has, so the session
   // does not hand them out again.
   waveQueueProvider: null,
-  _waveSession: null, // { id, key, token }
+  _waveSession: null, // { id, key, token, received }
+  // The Rotor session survives app restarts: the server remembers which tracks
+  // it already suggested and how they were skipped, which is exactly the state
+  // that prevents the Wave from falling back to yesterday's tracks after a
+  // restart. An unknown/terminated session is replaced by a fresh one below.
+  WAVE_SESSION_STORAGE_KEY: 'ym_wave_session',
 
   resetWaveSession() {
     this._waveSession = null;
+    try { localStorage.removeItem(this.WAVE_SESSION_STORAGE_KEY); } catch (_) {}
+  },
+
+  _loadStoredWaveSession(token, key) {
+    try {
+      const raw = localStorage.getItem(this.WAVE_SESSION_STORAGE_KEY);
+      if (!raw) return null;
+      const saved = JSON.parse(raw);
+      if (!saved || !saved.id || saved.key !== key || saved.token !== token) return null;
+      const received = Array.isArray(saved.received) ? saved.received.map(String).slice(-200) : [];
+      return { id: String(saved.id), key: saved.key, token: saved.token, received };
+    } catch (_) {
+      return null;
+    }
+  },
+
+  _saveWaveSession() {
+    try {
+      const session = this._waveSession;
+      if (!session || !session.id) {
+        localStorage.removeItem(this.WAVE_SESSION_STORAGE_KEY);
+        return;
+      }
+      localStorage.setItem(this.WAVE_SESSION_STORAGE_KEY, JSON.stringify({
+        id: session.id,
+        key: session.key,
+        token: session.token,
+        received: (session.received || []).slice(-200)
+      }));
+    } catch (_) {}
   },
 
   _mapRotorSequence(seq, libertyTracks) {
@@ -510,7 +545,13 @@ const YandexClient = {
   async _waveSessionBatch(token, seeds, queueIds) {
     const key = seeds.join('|');
     const headers = { ...this.getHeaders(token), 'Content-Type': 'application/json' };
-    const current = this._waveSession;
+    let current = this._waveSession;
+    if (!current) {
+      // The WebView was reloaded while the session was still alive: reuse it
+      // instead of starting from an empty recommendation state.
+      current = this._loadStoredWaveSession(token, key);
+      if (current) this._waveSession = current;
+    }
     const sameSession = !!(current && current.key === key && current.token === token);
     // `queue` tells the session which tracks we already have. The app's own
     // queue is not enough: refills may ask for several batches in a row before
@@ -518,7 +559,15 @@ const YandexClient = {
     // answers with the same batch again.
     const ids = [];
     const seenIds = new Set();
-    [...(sameSession ? current.received : []), ...(queueIds || [])].forEach(id => {
+    // Keep the in-session window short enough that the caller's own ids (the
+    // played history and queue) survive the slice below instead of being
+    // pushed out by up to 200 previously received tracks. The 100-id budget is
+    // shared: 40 for ids this session already received, the rest for the
+    // caller's list. When no session is reused, the caller gets the whole
+    // budget.
+    const received = sameSession ? current.received.slice(-40) : [];
+    const ownBudget = Math.max(100 - received.length, 0);
+    [...received, ...(queueIds || []).slice(-ownBudget)].forEach(id => {
       if (id === null || id === undefined || id === '') return;
       const k = String(id);
       if (seenIds.has(k)) return;
@@ -575,6 +624,7 @@ const YandexClient = {
       if (id !== undefined && id !== null) session.received.push(String(id));
     });
     if (session.received.length > 200) session.received.splice(0, session.received.length - 200);
+    this._saveWaveSession();
   },
 
   // Available wave settings, as the official app shows them. Returns
